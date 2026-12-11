@@ -1,0 +1,18 @@
+project:
+  type: default
+  render:
+    - analysis.qmd
+    - examples/simulation.qmd
+  output-dir: _output
+  execute-dir: project
+
+format:
+  html:
+    embed-resources: true
+    toc: true
+    code-fold: true
+    code-summary: R code
+
+execute:
+  warning: false
+  message: false

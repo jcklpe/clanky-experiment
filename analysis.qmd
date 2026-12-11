@@ -1,0 +1,1194 @@
+---
+title: "Clankiness Across Languages"
+subtitle: "P4 results and analysis"
+author: "Aslan French"
+format:
+  html:
+    embed-resources: true
+    toc: true
+    toc-location: left
+    code-fold: true
+    code-summary: "R code"
+    toc-depth: 2
+    code-tools: true
+    df-print: paged
+execute:
+  echo: true
+  warning: true
+  message: false
+---
+
+```{r}
+#| label: prepare-data
+#| include: false
+# Run from the project root. Empty rating cells remain NA, never zero.
+read_input <- function(table) {
+  read.csv(file.path('data/raw', paste0('Group6_P4_synthetic_', table, '.csv')),
+           na.strings = '', stringsAsFactors = FALSE, check.names = FALSE)
+}
+ratings <- read_input('ratings')
+readers <- read_input('readers')
+passages <- read_input('passages')
+sessions <- read_input('sessions')
+items <- c('llm_style', 'generality', 'template_like', 'vividness', 'personal_experience')
+check <- function(ok, message) if (!isTRUE(ok)) stop(message, call. = FALSE)
+check(nrow(readers) == 1800 && nrow(passages) == 240 && nrow(ratings) == 21600 && nrow(sessions) == 2000, 'Unexpected table sizes')
+check(!anyDuplicated(readers$reader_id) && !anyDuplicated(passages$passage_id) && !anyDuplicated(sessions$reader_id), 'Duplicate identifiers')
+check(!anyDuplicated(ratings[c('reader_id', 'passage_id')]), 'Repeated reader-passage pair')
+ri <- match(ratings$reader_id, readers$reader_id)
+pi <- match(ratings$passage_id, passages$passage_id)
+check(!anyNA(ri) && !anyNA(pi), 'Unmatched rating identifiers')
+for (field in c('language', 'assigned_label')) check(all(ratings[[field]] == readers[[field]][ri]), paste('Reader mismatch:', field))
+for (field in c('language', 'actual_source', 'brief_id')) check(all(ratings[[field]] == passages[[field]][pi]), paste('Passage mismatch:', field))
+check(all(table(readers$language, readers$assigned_label) == 300), 'Unexpected reader allocation')
+check(all(table(ratings$reader_id, ratings$actual_source) == 6), 'Expected six ratings per source per reader')
+check(all(table(ratings$passage_id, ratings$assigned_label) == 30), 'Unexpected passage allocation')
+check(all(vapply(split(ratings$brief_id, ratings$reader_id), function(x) length(unique(x)) == 12, logical(1))), 'Repeated briefs within reader')
+check(all(vapply(split(ratings$presentation_order, ratings$reader_id), function(x) identical(sort(as.integer(x)), 1:12), logical(1))), 'Invalid presentation sequence')
+check(setequal(sessions$reader_id[sessions$session_complete == 1], readers$reader_id) && all(readers$session_complete == 1), 'Completion mismatch')
+for (item in items) {
+  x <- ratings[[item]]; status <- ratings[[paste0(item, '_status')]]
+  check(!anyNA(status) && all(status %in% c('answered', 'cannot_judge')), paste('Invalid status:', item))
+  check(all(is.na(x) == (status == 'cannot_judge')), paste('Missingness mismatch:', item))
+  check(all(x[!is.na(x)] %in% 1:5), paste('Out of range:', item))
+}
+available_mean <- function(x) if (all(is.na(x))) NA_real_ else mean(x, na.rm = TRUE)
+available_sd <- function(x) if (sum(!is.na(x)) < 2) NA_real_ else sd(x, na.rm = TRUE)
+reader_summary <- readers
+for (src in c('human', 'qwen')) {
+  groups <- split(ratings$llm_style[ratings$actual_source == src], ratings$reader_id[ratings$actual_source == src])
+  reader_summary[[paste0(src, '_style_mean')]] <- vapply(groups, available_mean, numeric(1))[readers$reader_id]
+  reader_summary[[paste0('n_', src, '_style')]] <- vapply(groups, function(x) sum(!is.na(x)), integer(1))[readers$reader_id]
+}
+reader_summary$source_gap <- reader_summary$qwen_style_mean - reader_summary$human_style_mean
+reader_summary$paired_source_available <- !is.na(reader_summary$source_gap)
+reader_summary$overall_style_mean <- (reader_summary$human_style_mean + reader_summary$qwen_style_mean) / 2
+no_label <- ratings[ratings$assigned_label == 'no_label', ]
+passage_summary <- passages
+for (item in items) {
+  groups <- split(no_label[[item]], no_label$passage_id)
+  passage_summary[[paste0(item, '_mean')]] <- vapply(groups, available_mean, numeric(1))[passages$passage_id]
+  passage_summary[[paste0(item, '_n')]] <- vapply(groups, function(x) sum(!is.na(x)), integer(1))[passages$passage_id]
+  passage_summary[[paste0(item, '_sd')]] <- vapply(groups, available_sd, numeric(1))[passages$passage_id]
+}
+# Count uncertainty separately for each item, language, source and label, and each passage.
+uncertainty_summary <- function(keys) {
+  do.call(rbind, lapply(items, function(item) {
+    tmp <- ratings[keys]
+    tmp$cannot_judge <- as.integer(is.na(ratings[[item]]))
+    tmp$responses <- 1L
+    out <- aggregate(tmp[c('cannot_judge', 'responses')], tmp[keys], sum)
+    out$item <- item
+    out$percent_cannot_judge <- 100 * out$cannot_judge / out$responses
+    out
+  }))
+}
+uncertainty <- uncertainty_summary(c('language', 'actual_source', 'assigned_label'))
+passage_uncertainty <- uncertainty_summary('passage_id')
+rq1a <- reader_summary[reader_summary$assigned_label == 'no_label' & reader_summary$paired_source_available, ]
+check(nrow(rq1a) == 599, 'Recheck paired-source availability against the intake check')
+# Independently trace one reader back to the raw rows, including subtraction direction.
+first <- ratings[ratings$reader_id == 'R0001', ]
+check(isTRUE(all.equal(reader_summary$source_gap[reader_summary$reader_id == 'R0001'], -1)), 'R0001 expected source gap -1')
+check(isTRUE(all.equal(available_mean(first$llm_style[first$actual_source == 'human']), 22/6)), 'R0001 human mean mismatch')
+dir.create('data/derived', recursive = TRUE, showWarnings = FALSE)
+outputs <- list(reader_summary = reader_summary, no_label_passage_summary = passage_summary,
+                uncertainty_by_condition = uncertainty, uncertainty_by_passage = passage_uncertainty,
+                rq1a_readers = rq1a)
+for (name in names(outputs)) write.csv(outputs[[name]], file.path('data/derived', paste0(name, '.csv')), row.names = FALSE, na = '')
+cat('Data checks passed. Prepared', nrow(reader_summary), 'readers;', nrow(rq1a), 'have paired no-label source means.\n')
+data.frame(table = c('Readers', 'Passages', 'Ratings', 'Sessions'),
+           rows = c(nrow(readers), nrow(passages), nrow(ratings), nrow(sessions)))
+```
+```{r}
+#| label: summary-functions
+#| include: false
+summarize_numeric <- function(x) {
+  missing <- sum(is.na(x)); x <- x[is.finite(x)]
+  if (!length(x)) return(c(n = 0, missing = missing, mean = NA, sd = NA, min = NA, max = NA, skewness = NA, excess_kurtosis = NA))
+  centered <- x - mean(x); m2 <- mean(centered^2)
+  c(n = length(x), missing = missing, mean = mean(x), sd = sd(x),
+    min = min(x), max = max(x),
+    skewness = if (m2 > 0) mean(centered^3)/m2^1.5 else NA,
+    excess_kurtosis = if (m2 > 0) mean(centered^4)/m2^2 - 3 else NA)
+}
+summary_by <- function(data, keys, variables) {
+  groups <- split(seq_len(nrow(data)), interaction(data[keys], drop = TRUE))
+  do.call(rbind, lapply(groups, function(rows) do.call(rbind, lapply(variables, function(v) {
+    cbind(data[rows[1], keys, drop = FALSE], variable = v,
+          as.data.frame(as.list(summarize_numeric(data[[v]][rows]))))
+  }))))
+}
+format_p <- function(p) ifelse(is.na(p), NA_character_, ifelse(p < .001, '< .001', paste0('= ', sub('^0', '', sprintf('%.3f', p)))))
+export_table <- function(x, name) write.csv(x, file.path('data/derived', paste0(name, '.csv')), row.names = FALSE, na = '')
+```
+```{r}
+#| label: rq1b-correlations
+#| include: false
+features <- c('generality', 'template_like', 'vividness', 'personal_experience')
+feature_labels <- c('Generality', 'Template-likeness', 'Vividness', 'Apparent personal experience')
+spearman_summary <- function(data, features) {
+  do.call(rbind, lapply(c('English', 'Chinese'), function(lang) {
+    do.call(rbind, lapply(c('pooled', 'human', 'qwen'), function(src) {
+      d <- data[data$language == lang & (src == 'pooled' | data$actual_source == src), ]
+      do.call(rbind, lapply(features, function(v) {
+        ok <- complete.cases(d[c('llm_style_mean', paste0(v, '_mean'))])
+        x <- d[[paste0(v, '_mean')]][ok]; y <- d$llm_style_mean[ok]
+        data.frame(language = lang, source = src, feature = v, n_passages = sum(ok),
+                   spearman_rho = if (length(x) > 1 && sd(x) > 0 && sd(y) > 0) cor(round(x, 12), round(y, 12), method = 'spearman') else NA_real_)
+      }))
+    }))
+  }))
+}
+rq1b_results <- spearman_summary(passage_summary, features)
+rq1b_comparison <- reshape(rq1b_results, idvar = c('source', 'feature'), timevar = 'language', direction = 'wide')
+knitr::kable(rq1b_comparison, digits = 3)
+export_table(rq1b_results, 'rq1b_correlations')
+export_table(rq1b_comparison, 'rq1b_language_comparison')
+passage_spread <- summary_by(passage_summary, c('language', 'actual_source'),
+                            unlist(lapply(items, function(v) paste0(v, c('_n', '_sd')))))
+knitr::kable(passage_spread[c('language', 'actual_source', 'variable', 'n', 'mean', 'min', 'max')], digits = 3)
+export_table(passage_spread, 'passage_response_spread')
+```
+```{r}
+#| label: condition-means
+#| include: false
+paired_readers <- reader_summary[reader_summary$paired_source_available, ]
+reader_variables <- c('human_style_mean', 'qwen_style_mean', 'overall_style_mean', 'source_gap')
+condition_means <- summary_by(paired_readers, c('language', 'assigned_label'), reader_variables)
+condition_means$se <- condition_means$sd/sqrt(condition_means$n)
+condition_means$ci_low <- condition_means$mean - qt(.975, condition_means$n-1)*condition_means$se
+condition_means$ci_high <- condition_means$mean + qt(.975, condition_means$n-1)*condition_means$se
+knitr::kable(condition_means[c('language', 'assigned_label', 'variable', 'n', 'mean', 'sd', 'ci_low', 'ci_high')], digits = 3)
+export_table(condition_means, 'condition_means')
+```
+
+# What prompted the study
+
+The idea came from a conversation with a friend who described a distinctive style in Chinese text written by large language models (LLMs). I'd noticed something similar in English, and we started comparing notes. He wondered whether the model might be writing in English first and then translating into Chinese. That made me curious about what we were each picking up on when we said a passage sounded like it came from a model.
+
+I call those perceived qualities "clankiness." What I'm interested in here is whether people reading English and Chinese pick up on similar clues, or whether a quality that gives that impression in one language barely matters in the other. If some clues turn out to be shared, how they came to be shared is a question for a follow-up study.
+
+# Study design
+
+I designed a survey around short imagined reflections, with each reader seeing six passages written by people and six generated by Qwen3-235B-A22B-Instruct-2507. Including human writing gives us a baseline: even when a person wrote a passage, readers might still think it sounds like an LLM (RQ1a). The design called for monolingual readers in the United States to rate English passages and monolingual readers in mainland China to rate Chinese passages. For this analysis, the instructor supplied synthetic ratings for 1,800 readers and 240 passages.
+
+```{r}
+#| label: fig-sample-flow
+#| echo: false
+#| fig-width: 9
+#| fig-height: 4.4
+#| fig-cap: "The passage pool, one reader session, and the simulated sample. The English no-label group has one fewer usable pair because one reader had no numeric Qwen style ratings."
+#| fig-alt: "There were 240 passages, with 60 human and 60 Qwen passages in each language. One session drew six of each source in one language, under one assigned label. In each language, 900 of 1,000 eligible starts completed. Each language and label group included 300 completed sessions. Usable source gaps numbered 299 in the English no-label group and 300 in all other groups, giving 599 gaps for RQ1a and 1,799 for RQ2."
+old_par <- par(mar = rep(.15, 4), family = 'sans')
+plot.new()
+plot.window(xlim = c(0, 16), ylim = c(0, 8.6), xaxs = 'i', yaxs = 'i')
+ink <- '#19394E'
+muted <- '#344A58'
+rule <- '#CFDCE4'
+blue <- '#245A7A'
+orange <- '#A95010'
+n_label <- function(n) format(n, big.mark = ',', trim = TRUE)
+languages <- c('English', 'Chinese')
+label_keys <- c('no_label', 'told_human', 'told_llm')
+label_text <- c('No label', 'Told human', 'Told LLM')
+
+rect(.12, 5.75, 6.55, 8.5, col = '#EDF3F7', border = NA)
+text(.42, 8.03, paste(nrow(passages), 'passages in the pool'), adj = 0, font = 2, col = ink, cex = .96)
+text(c(4.03, 5.57), 7.48, c('Human', 'Qwen'), cex = .78, font = 2, col = c(blue, orange))
+segments(.42, 7.23, 6.23, 7.23, col = rule)
+for (i in seq_along(languages)) {
+  lang <- languages[i]
+  y <- c(6.92, 6.32)[i]
+  text(.45, y, lang, adj = 0, cex = .81)
+  counts <- table(factor(passages$actual_source[passages$language == lang], levels = c('human', 'qwen')))
+  text(c(4.03, 5.57), y, counts, font = 2, cex = .86)
+}
+
+rect(6.72, 5.75, 15.88, 8.5, col = '#EDF3F7', border = NA)
+text(7.05, 8.03, 'One reader session', adj = 0, font = 2, col = ink, cex = .96)
+text(7.05, 7.52, '12 passages in one language, under one label condition', adj = 0, cex = .79)
+for (i in seq_len(12)) {
+  x <- 7.38 + (i - 1) * .68 + if (i > 6) .24 else 0
+  rect(x - .23, 6.46, x + .23, 7.04, col = if (i <= 6) blue else orange, border = NA)
+}
+text(c(9.08, 13.4), 6.03, c('6 human', '6 Qwen'), col = c(blue, orange), font = 2, cex = .78)
+
+text(.43, 5.13, paste(n_label(nrow(sessions)), 'eligible starts'), adj = 0, font = 2, cex = .94, col = ink)
+text(15.54, 5.13, paste(n_label(nrow(readers)), 'completed questionnaires'), adj = 1, cex = .87, col = muted)
+cols <- c(5.87, 9.76, 13.62)
+text(cols, 4.28, label_text, font = 2, cex = .84, col = ink)
+for (i in seq_along(languages)) {
+  lang <- languages[i]
+  y <- c(3.36, 2.12)[i]
+  complete <- readers$language == lang
+  started <- sum(sessions$language == lang)
+  rect(.13, y - .55, 15.87, y + .55, col = '#F0F4F7', border = NA)
+  text(.43, y + .17, paste(lang, n_label(started), 'starts', sep = ' '), adj = 0, font = 2, cex = .8, col = ink)
+  text(.43, y - .23, sprintf('%d completed / %d stopped', sum(complete), started - sum(complete)),
+       adj = 0, cex = .73, col = muted)
+  for (j in seq_along(cols)) {
+    in_group <- complete & readers$assigned_label == label_keys[j]
+    complete_count <- sum(in_group)
+    paired_count <- sum(in_group & reader_summary$paired_source_available)
+    text(cols[j], y + .17, paste(complete_count, 'completed'), font = 2, cex = .82)
+    text(cols[j], y - .23, paste(paired_count, 'usable gaps'), cex = .72,
+         col = if (paired_count < complete_count) '#89351B' else muted)
+  }
+}
+text(.42, .87, 'Usable source gaps', adj = 0, font = 2, cex = .79, col = ink)
+text(15.55, .87, sprintf('%d with no label (RQ1a)     /     %s across all labels (RQ2)',
+                         nrow(rq1a), n_label(sum(reader_summary$paired_source_available))),
+     adj = 1, cex = .83, col = ink)
+par(old_par)
+```
+
+For each passage, readers first rated how much it sounded like LLM writing on a scale from 1 to 5. Then they rated how much they agreed with four statements about the writing.
+
+```{r}
+#| label: fig-rating-items
+#| echo: false
+#| fig-width: 8.4
+#| fig-height: 2.9
+#| fig-cap: "The five ratings for each passage. Each item also offered 'Cannot judge'."
+#| fig-alt: "Overall LLM style was rated first, from 1 Not at all to 5 Very strongly. Readers then rated agreement with four statements: the text is generalized, seems template-like, is vivid, and seems to be written from personal experience."
+old_par <- par(mar = rep(.15, 4), family = 'sans')
+plot.new()
+plot.window(xlim = c(0, 10), ylim = c(0, 5), xaxs = 'i', yaxs = 'i')
+icon_color <- '#245A7A'
+draw_rating_icon <- function(x, y, icon) {
+  rect(x - .29, y - .41, x + .29, y + .41, col = '#DCE9F3', border = NA)
+  if (icon == 'robot') {
+    rect(x - .17, y - .21, x + .17, y + .16, col = icon_color, border = NA)
+    segments(x, y + .16, x, y + .29, col = icon_color, lwd = 1.4)
+    points(x, y + .29, pch = 16, cex = .49, col = '#A95010')
+    points(x + c(-.07, .07), rep(y + .02, 2), pch = 16, cex = .47, col = 'white')
+    segments(x - .062, y - .105, x + .062, y - .105, col = 'white', lwd = 1)
+  } else if (icon == 'generality') {
+    segments(x - .17, y + .12, x + .17, y + .12, col = icon_color, lwd = 2.3)
+    points(x + c(-.125, 0, .125), rep(y - .10, 3), pch = 16, cex = .56, col = icon_color)
+  } else if (icon == 'template') {
+    for (offset in c(-.18, 0, .18)) {
+      rect(x - .17, y + offset - .045, x - .085, y + offset + .045, col = icon_color, border = NA)
+      rect(x - .04, y + offset - .045, x + .17, y + offset + .045, col = icon_color, border = NA)
+    }
+  } else if (icon == 'vividness') {
+    polygon(x + c(0, .055, .19, .055, 0, -.055, -.19, -.055),
+            y + c(.29, .082, 0, -.082, -.29, -.082, 0, .082), col = icon_color, border = NA)
+  } else {
+    points(x - .015, y + .13, pch = 16, col = icon_color, cex = 1.02)
+    rect(x - .148, y - .25, x + .13, y - .042, col = icon_color, border = NA)
+  }
+}
+rect(.1, 3.35, 9.9, 4.9, col = '#E3EDF4', border = NA)
+draw_rating_icon(.57, 4.11, 'robot')
+text(1.02, 4.43, 'Overall LLM style', adj = 0, font = 2, col = '#19394E')
+text(1.02, 3.88, 'How much does this passage sound like LLM writing?', adj = 0, cex = .79)
+text(9.6, 3.88, '1  Not at all  to  5  Very strongly', adj = 1, cex = .74, col = '#19394E')
+text(.1, 2.93, 'Four separate qualities', adj = 0, font = 2, col = '#19394E')
+text(9.9, 2.93, '1  Strongly disagree  to  5  Strongly agree', adj = 1, cex = .78, col = '#19394E')
+stems <- c('The text is generalized.', 'The text seems template-like.',
+           'The text is vivid.', 'The text seems to be written from personal experience.')
+icons <- c('generality', 'template', 'vividness', 'experience')
+for (i in seq_along(stems)) {
+  x <- if (i %% 2 == 1) .1 else 5.05
+  y <- if (i <= 2) 2.48 else 1.24
+  rect(x, y - 1.1, x + 4.85, y, col = '#F1F4F6', border = NA)
+  draw_rating_icon(x + .47, y - .55, icons[i])
+  text(x + .88, y - .31, feature_labels[i], adj = 0, font = 2, cex = .76)
+  text(x + .88, y - .77, paste(strwrap(stems[i], 45), collapse = '\n'), adj = 0, cex = .69)
+}
+par(old_par)
+```
+
+I adapted those four statements from a set of 13 ratings in Litvinova and Dekhnich (2026). In that study, linguists rated qualities of Russian texts before judging who wrote them. I kept the statements separate so I could look at one quality at a time (RQ1b). For instance, do passages that readers find more template-like also sound more like an LLM? If so, does that association show up in both languages?
+
+My other question was whether a passage sounds different when readers are told who wrote it. Porter and Machery (2024) varied what readers were told about the authorship of poems, and I borrowed that distinction between who actually wrote a text and who the reader is told wrote it. Within each language, readers were assigned to one of three groups for the whole session: no label, a human label, or an LLM label. Everyone rated passages from both sources, which means a passage written by a person could appear with an LLM label.
+
+For the source and label questions, I first calculated an average rating for human passages and an average rating for Qwen passages within each reader. For the question about writing qualities, I used the no-label group and averaged ratings by passage. Each no-label passage received thirty evaluations before removing any "Cannot judge" answers. @fig-paired-example shows a worked example of the reader averages.
+
+The clearest overlap in the synthetic ratings was that general or template-like passages tended to sound more like LLM writing in both languages. Vividness had a clearer association with sounding less like an LLM in English. When readers saw no label, Qwen passages scored about four tenths of a point higher than human passages in both languages. The LLM label narrowed that gap in English, while the Chinese gap changed little.
+
+## Research questions and analysis plan
+- **RQ1a:** Without authorship labels, do ratings differ between human and Qwen passages, and does that gap differ by language?
+- **RQ1b:** Are the same perceived qualities associated with LLM style in both languages? Compare descriptive Spearman correlations of passage averages, including separate human and Qwen summaries.
+- **RQ2:** Do assigned authorship labels change overall ratings and the human-Qwen gap? Analyze each language separately. The main hypothesis predicts a smaller gap under the LLM label than under no label.
+
+The revised P3 plan calls for mixed ANOVA, with rank-based tests available if the assumption checks warrant a fallback. Holm correction applies separately within each of the four pairs below. RQ1b compares correlations descriptively.
+
+| Pair | One test | Other test |
+| --- | --- | --- |
+| RQ1a: Source gap | Is there a gap on average? | Does the gap differ by language? |
+| RQ2: Overall label effect | English | Chinese |
+| RQ2: Change in the gap across all labels | English | Chinese |
+| RQ2: LLM label versus no label | English | Chinese |
+
+Each hypothesis test gives a raw p-value. Holm comes in afterward, when deciding which results meet the 5% cutoff for a pair of tests. Sort the two raw p-values from smaller to larger. The smaller one must meet .025 before the larger one gets a chance at .05. For example, if the smaller p-value were .03, neither result would pass. English or Chinese can come first, depending on the actual p-values.
+
+```{r}
+#| label: fig-holm-example
+#| echo: false
+#| fig-width: 7.6
+#| fig-height: 2.05
+#| fig-cap: "Illustrative Holm correction for one pair. Both results pass in this example."
+#| fig-alt: "The smaller raw p-value of .020 passes the .025 cutoff. Proceed to the larger raw p-value of .040, which passes the .050 cutoff. If the first p-value had failed, neither would pass."
+old_par <- par(mar = rep(.15, 4), family = 'sans')
+plot.new()
+plot.window(xlim = c(0, 15), ylim = c(0, 4), xaxs = 'i', yaxs = 'i')
+rect(.12, .75, 6.45, 3.85, col = '#E7EFF5', border = NA)
+rect(8.55, .75, 14.88, 3.85, col = '#E7EFF5', border = NA)
+text(c(.53, 8.96), 3.23, c('1. Check the smaller p-value', '2. Check the larger p-value'),
+     adj = 0, font = 2, cex = .83, col = '#19394E')
+text(c(.53, 8.96), 2.18, c('.020 is below .025', '.040 is below .050'), adj = 0, cex = .94)
+text(c(.53, 8.96), 1.22, rep('Passes', 2), adj = 0, cex = .79, font = 2, col = '#17684F')
+arrows(6.65, 2.12, 8.35, 2.12, length = .09, col = '#778B99')
+text(7.5, 2.63, 'If it passes', cex = .71, col = '#344A58')
+text(.15, .26, 'If step 1 fails, stop. Neither test passes.', adj = 0, cex = .79)
+par(old_par)
+```
+
+The results tables show the same decisions using Holm-adjusted p-values. Those adjusted values can all be compared with .05.
+
+### Source files and data checks
+The data come in four CSVs in `data/raw/`. Each row in Ratings records one reader's evaluation of one passage. The Readers and Passages files describe those readers and passages, and Sessions also records eligible readers who started without finishing. The preparation code checks these files before writing summaries to `data/derived/`.
+
+```{r}
+#| label: show-analysis-inputs
+#| ref.label: !expr c('prepare-data', 'summary-functions', 'rq1b-correlations', 'condition-means')
+#| eval: false
+#| include: true
+#| echo: true
+```
+
+
+The code checks that the IDs join correctly and that labels, ratings, and missing-response codes use the expected values. It also confirms that each reader saw six passages from each source and twelve distinct briefs. It checks the presentation positions and confirms that each passage was evaluated thirty times under each label. The checks for whether the data meet the assumptions of the tests appear with the analyses below.
+
+### Completion and missing responses
+The sample flow in @fig-sample-flow shows where the 200 incomplete sessions dropped out. They account for 10% of eligible starts and contribute to completion counts only.
+
+Whenever a blank rating was marked "Cannot judge" in the status field, the average used the remaining numeric answers. If a reader chose "Cannot judge" for all six overall-style ratings from one source, there was no average for that source, which meant the reader could not contribute a gap.
+
+
+One English no-label reader chose "Cannot judge" for all six Qwen passages and five of the six human passages on the overall-style item. The one numeric human rating stays in summaries that can use it. Without a Qwen average, the reader could not contribute a source gap, leaving 599 readers for RQ1a and 1,799 for RQ2. Across all five items, `r sum(is.na(ratings[items]))` of `r nrow(ratings)*length(items)` answers (`r round(100*sum(is.na(ratings[items]))/(nrow(ratings)*length(items)), 2)`%) are "Cannot judge".
+
+The full missing-response breakdowns are in `data/derived/uncertainty_by_condition.csv` and `data/derived/uncertainty_by_passage.csv`.
+
+
+# Descriptive statistics and screening
+The descriptive tables show how many numeric answers were available, how many were missing, and how much the answers varied. The histograms help us see whether the values lean to one side or have more extreme observations than a bell-shaped curve would suggest. The shape columns put numbers on what we see in those plots. In the tables, the tail-weight statistic the assignment calls excess kurtosis is zero for a normal curve.
+
+
+### Participant characteristics
+```{r}
+#| label: participant-descriptives
+participant_numeric <- summary_by(readers, 'language', c('age_years', 'reading_screen_score'))
+participant_display_numeric <- transform(participant_numeric,
+                                         variable = ifelse(variable == 'age_years', 'Age (years)', 'Reading screen'))
+knitr::kable(participant_display_numeric[c('language', 'variable', 'n', 'missing', 'mean', 'sd', 'min', 'max')],
+             row.names = FALSE, col.names = c('Language', 'Measure', 'N', 'Missing', 'Mean', 'SD', 'Min', 'Max'),
+             digits = 2, caption = "Age and reading screen scores by language.")
+
+participant_categories <- do.call(rbind, lapply(c('ai_awareness_use_profile', 'suspected_llm_reading_days_band', 'assigned_label'), function(v) {
+  out <- as.data.frame(table(language = readers$language, category = readers[[v]], useNA = 'ifany'))
+  out$variable <- v
+  out$percent <- 100 * out$Freq / as.numeric(table(readers$language)[as.character(out$language)])
+  out
+}))
+participant_display <- transform(participant_categories, response = sprintf('%d (%.1f%%)', Freq, percent))
+participant_display <- reshape(participant_display[c('language', 'variable', 'category', 'response')],
+                               idvar = c('variable', 'category'), timevar = 'language', direction = 'wide')
+measure_names <- c(ai_awareness_use_profile = 'AI awareness and use',
+                   suspected_llm_reading_days_band = 'Perceived exposure', assigned_label = 'Assigned label')
+participant_display$variable <- unname(measure_names[participant_display$variable])
+participant_display$category <- gsub('_', ' ', participant_display$category)
+knitr::kable(participant_display[c('variable', 'category', 'response.English', 'response.Chinese')],
+             row.names = FALSE, col.names = c('Measure', 'Response', 'English', 'Chinese'),
+             caption = "Participant characteristics by language, with counts and percentages.")
+completion_by_language <- as.data.frame(table(sessions$language, sessions$session_complete))
+names(completion_by_language) <- c('language', 'complete', 'sessions')
+export_table(participant_numeric, 'participant_numeric')
+export_table(participant_categories, 'participant_categories')
+export_table(completion_by_language, 'completion_by_language')
+```
+
+```{r}
+#| label: fig-participant-profile
+#| echo: false
+#| fig-width: 9
+#| fig-height: 6.7
+#| fig-cap: "Age, reading screen scores, and familiarity with LLM writing among completed sessions. Percentages use the 900 completed sessions in each language."
+#| fig-alt: "Four panels show the age distribution, reading screen scores, personal LLM use, and suspected exposure by language. The age and screen distributions look similar. The largest differences are in the personal LLM use categories."
+old_par <- par(mfrow = c(2, 2), mar = c(4, 4, 2.8, 1), oma = c(0, 0, 2, 0))
+language_colors <- c(English = '#245A7A', Chinese = '#A95010')
+langs <- names(language_colors)
+age_summary <- lapply(langs, function(lang) {
+  hist(readers$age_years[readers$language == lang], breaks = c(18, seq(20, 100, by = 10)),
+       include.lowest = TRUE, right = FALSE, plot = FALSE)
+})
+age_percent <- vapply(age_summary, function(h) 100 * h$counts / sum(h$counts), numeric(9))
+age_bins <- c('18-19', '20s', '30s', '40s', '50s', '60s', '70s', '80s', '90s')
+barplot(t(age_percent), beside = TRUE, col = language_colors, border = NA, names.arg = age_bins,
+        cex.names = .76, ylim = c(0, 25), main = 'Age', ylab = 'Completed readers (%)')
+category_bars <- function(matrix, labels, heading) {
+  barplot(matrix, beside = TRUE, col = language_colors, border = NA, names.arg = labels,
+          cex.names = .75, ylim = c(0, 100), main = heading, ylab = 'Completed readers (%)')
+}
+screen <- table(readers$language, readers$reading_screen_score)[langs, , drop = FALSE]
+category_bars(100 * prop.table(screen, 1), paste(colnames(screen), 'correct'), 'Reading screen (3 questions)')
+plot_profile <- function(variable, codes, labels, heading) {
+  d <- participant_categories[participant_categories$variable == variable, ]
+  percentages <- vapply(codes, function(code) {
+    rows <- d[d$category == code, ]
+    rows$percent[match(langs, rows$language)]
+  }, numeric(length(langs)))
+  barplot(percentages, beside = TRUE, col = language_colors, border = NA, names.arg = labels,
+          cex.names = .66, ylim = c(0, 42), main = heading, ylab = 'Completed readers (%)')
+}
+plot_profile('ai_awareness_use_profile',
+             c('not_aware', 'aware_never_used', 'monthly_or_less', 'weekly', 'daily'),
+             c('Unaware', 'Never used', 'Monthly\nor less', 'Weekly', 'Daily'), 'Personal LLM use')
+plot_profile('suspected_llm_reading_days_band',
+             c('0_days', '1_3_days', '4_10_days', '11_20_days', '21_30_days', 'not_sure'),
+             c('0', '1-3', '4-10', '11-20', '21-30', 'Unsure'), 'Days reading suspected LLM text')
+par(fig = c(0, 1, 0, 1), oma = rep(0, 4), mar = rep(0, 4), new = TRUE)
+plot.new()
+legend('top', legend = langs, fill = language_colors, border = NA, bty = 'n', horiz = TRUE, cex = .9)
+par(old_par)
+```
+
+Country and language coincide by design. All completed readers passed the consent and language screening rules; these constant fields are checked rather than treated as explanatory variables.
+
+```{r}
+#| label: eligibility-checks
+stopifnot(all(readers$age_years >= 18), all(readers$consent_given == 1),
+          all(readers$additional_language_functional == 0),
+          all(readers$reading_screen_pass == 1), all(readers$reading_screen_score >= 2),
+          all(readers$native_language_history == 'target_only'),
+          all(readers$target_reading_ability == 'yes'))
+participant_missing <- data.frame(variable = names(readers), missing = colSums(is.na(readers)))
+export_table(participant_missing, 'participant_missing')
+```
+
+Full completion counts and field-level missing counts are exported in `completion_by_language.csv` and `participant_missing.csv`.
+
+### Rating items and reader averages
+Individual answers on each item fall into five ordered categories, so those histograms have five possible values. Averaging the ratings first gives each reader an overall rating and a source gap for the ANOVA. The supplementary code also saves the breakdowns by language and assigned label.
+
+```{r}
+#| label: outcome-descriptives
+raw_item_summary <- summary_by(ratings, 'language', items)
+reader_descriptives <- summary_by(reader_summary, c('language', 'assigned_label'), reader_variables)
+reader_pooled <- summary_by(reader_summary, 'language', reader_variables)
+reader_pooled$variable <- c('Human rating', 'Qwen rating', 'Overall rating', 'Source gap')[
+  match(reader_pooled$variable, reader_variables)]
+raw_display <- raw_item_summary
+raw_display$variable <- c('LLM style', feature_labels)[match(raw_display$variable, c('llm_style', features))]
+outcome_columns <- c('Language', 'Measure', 'N', 'Missing', 'Mean', 'SD', 'Min', 'Max', 'Skew', 'Tail weight')
+knitr::kable(raw_display, row.names = FALSE, col.names = outcome_columns, digits = 2,
+             caption = "Response distributions for the five items.")
+knitr::kable(reader_pooled, row.names = FALSE, col.names = outcome_columns, digits = 2,
+             caption = "Reader averages and source gaps by language, pooling labels. Tail weight is reported as excess kurtosis, which is zero for a normal distribution.")
+export_table(raw_item_summary, 'raw_item_descriptives')
+export_table(reader_descriptives, 'reader_descriptives')
+export_table(summary_by(ratings, c('language', 'assigned_label', 'actual_source'), items), 'rating_condition_descriptives')
+```
+
+```{r}
+#| label: fig-item-distributions
+#| fig-width: 8.8
+#| fig-height: 6.5
+#| fig-cap: "Percent of numeric responses at each point on the five-item rating scales. Every panel uses the same scale. These are discrete response categories."
+#| fig-alt: "Grouped bars compare English and Chinese ratings from 1 through 5 for all five items. Both languages have their highest share at 3 throughout."
+old_par <- par(mfrow = c(3, 2), mar = c(3.5, 4, 2.1, .65), mgp = c(2, .68, 0))
+item_titles <- c('Overall LLM style', feature_labels)
+for (i in seq_along(items)) {
+  counts <- table(ratings$language, factor(ratings[[items[i]]], levels = 1:5))[langs, ]
+  barplot(100 * prop.table(counts, 1), beside = TRUE, col = language_colors, border = NA,
+          names.arg = 1:5, ylim = c(0, 42), ylab = 'Numeric responses (%)', main = item_titles[i],
+          cex.main = .92, xlab = 'Response')
+}
+plot.new()
+legend('center', langs, fill = language_colors, border = NA, bty = 'n', cex = .95)
+par(old_par)
+```
+
+```{r}
+#| label: fig-reader-distributions
+#| fig-width: 9.4
+#| fig-height: 7.3
+#| fig-cap: "Reader averages and source gaps, pooled across labels within each language. Each pair uses the same bins and axes. The red curve is a normal distribution fitted to the observations in that panel."
+#| fig-alt: "Histograms show the distributions of human and Qwen averages, the overall style average, and the source gap in both languages. The Qwen averages are higher on the scale, while most source gaps are near zero or slightly positive."
+old_par <- par(mfrow = c(4, 2), mar = c(3.4, 3.95, 1.85, .7), mgp = c(2, .67, 0))
+reader_titles <- c('Average for human passages', 'Average for Qwen passages', 'Overall average', 'Qwen minus human gap')
+for (i in seq_along(reader_variables)) {
+  v <- reader_variables[i]
+  is_gap <- v == 'source_gap'
+  limits <- if (is_gap) c(-4, 4) else c(1, 5)
+  breaks <- if (is_gap) seq(-4.125, 4.125, by = .25) else seq(1, 5, by = .25)
+  groups <- split(reader_summary[[v]], reader_summary$language)
+  groups <- lapply(groups[langs], function(x) x[is.finite(x)])
+  histograms <- lapply(groups, hist, breaks = breaks, plot = FALSE)
+  height <- max(vapply(histograms, function(h) max(h$density), numeric(1)))
+  for (lang in langs) {
+    x <- groups[[lang]]
+    plot(histograms[[lang]], freq = FALSE, main = paste(lang, reader_titles[i], sep = ' / '),
+         xlim = limits, ylim = c(0, max(height, dnorm(0, sd = sd(x))) * 1.06),
+         xlab = if (is_gap) 'Difference in rating points' else 'Average style rating (1 to 5)',
+         ylab = 'Density', col = adjustcolor(language_colors[lang], .45), border = 'white',
+         cex.main = .82, cex.axis = .76, cex.lab = .83)
+    measured_mean <- mean(x)
+    measured_sd <- sd(x)
+    curve(dnorm(x, measured_mean, measured_sd), add = TRUE, col = '#9C342B', lwd = 2)
+    if (is_gap) abline(v = 0, lty = 2, col = '#66747D')
+  }
+}
+par(old_par)
+```
+
+For individual items, the English and Chinese bars look alike because the numeric responses cluster near the middle of the same five-point scale. Small differences in how often people chose a response are easier to see on the shared axes. Averaging by reader lets us see another pattern: the distribution for Qwen sits somewhat to the right of the human distribution in both languages. The gap histograms also show some negative values, meaning some readers rated human passages as more LLM-like on average. These histograms pool the labels and describe the spread of ratings. The later tests address the planned comparisons between groups.
+
+The reader averages were roughly bell-shaped, with some departures from the fitted curves. The shape summaries and plots showed no strong tilt to one side or extreme values that called for a transformation. A log transformation would also be a poor fit for the source gaps, which can be zero or negative. Keeping the original scale lets us explain the differences in rating points.
+
+### Unusual observations
+Within each language and label, I used the boxplot rule to flag observations for a closer look. The rule flags values more than 1.5 interquartile ranges below the first quartile or above the third. A flagged value stayed in the analysis if the underlying ratings were valid.
+
+```{r}
+#| label: outlier-audit
+outlier_records <- do.call(rbind, lapply(split(paired_readers, interaction(paired_readers$language, paired_readers$assigned_label)), function(d) {
+  do.call(rbind, lapply(reader_variables, function(v) {
+    x <- d[[v]]; q <- quantile(x, c(.25, .75)); span <- diff(q)
+    flag <- x < q[1] - 1.5*span | x > q[2] + 1.5*span
+    data.frame(reader_id = d$reader_id[flag], language = d$language[flag], assigned_label = d$assigned_label[flag],
+               variable = rep(v, sum(flag)), value = x[flag],
+               mean_change_if_removed = abs((x[flag] - mean(x))/(length(x)-1)))
+  }))
+}))
+export_table(outlier_records, 'outlier_audit')
+flagged_ratings <- ratings[ratings$reader_id %in% outlier_records$reader_id, ]
+stopifnot(all(vapply(flagged_ratings[items], function(x) all(is.na(x) | x %in% 1:5), logical(1))))
+export_table(flagged_ratings, 'flagged_reader_raw_ratings')
+```
+
+Retain all structurally valid extreme observations. Their ratings remain within the allowed range, and disagreement with the expected pattern is not an error. The largest single-reader change to any inspected cell mean is `r round(max(outlier_records$mean_change_if_removed), 3)` points. That is a check on cell means, not a claim that all test results are insensitive to individual observations.
+
+### How a reader contributes one source gap
+A reader's source gap is their average rating for Qwen passages minus their average rating for human passages. A positive gap means they thought Qwen passages sounded more like LLM writing, and a negative gap means they gave higher ratings to the human passages.
+
+Taking the difference within each reader matters because people use the scale differently. In @fig-paired-example, Reader B uses higher ratings overall, yet both readers put Qwen one point above human writing.
+
+```{r}
+#| label: fig-paired-example
+#| echo: false
+#| fig-width: 7.1
+#| fig-height: 2.5
+#| fig-cap: "Hypothetical example of averaging by reader. Each dot stands for an average across passages from one source."
+#| fig-alt: "Reader A averages 2 for human and 3 for Qwen. Reader B averages 3 for human and 4 for Qwen. Both have a source gap of plus 1."
+old_par <- par(mar = c(4, 6, 1, 1))
+plot(NA, xlim = c(1, 5), ylim = c(.45, 2.55), xlab = 'Average LLM-style rating (1 to 5)',
+     ylab = '', xaxt = 'n', yaxt = 'n', bty = 'n')
+axis(1, at = 1:5)
+axis(2, at = c(2, 1), labels = c('Reader A', 'Reader B'), tick = FALSE, las = 1)
+abline(v = 1:5, col = '#DFE8ED')
+for (i in 1:2) {
+  y <- 3 - i
+  human <- 1 + i
+  qwen <- human + 1
+  segments(human, y, qwen, y, col = '#7794A5', lwd = 2)
+  points(c(human, qwen), rep(y, 2), pch = c(16, 17),
+         col = c('#245A7A', '#A95010'), cex = 1.35)
+  text(c(human, qwen), rep(y + .29, 2), c('Human', 'Qwen'), cex = .8)
+  text((human + qwen) / 2, y - .28, '+1 point', cex = .83, col = '#344A58')
+}
+par(old_par)
+```
+
+# RQ1a. Did the no-label source gap differ by language?
+The two planned tests ask:
+
+1. Is the average Qwen-minus-human gap different from zero, giving English and Chinese equal weight?
+2. Is the gap different between English and Chinese?
+
+With two sources, the source and source-by-language tests in the mixed ANOVA can be calculated from the reader gaps. Each reader contributes one gap, and the variation in those gaps within each language helps determine how precisely the group difference can be estimated. The model uses `lm()` to fit the gaps and expresses the two tests as F statistics. When it estimates the overall gap, it gives the languages equal weight despite the difference of one reader in the usable samples.
+
+### Check the no-label gaps before testing
+The no-label comparison includes 299 English readers and 300 Chinese readers with numeric averages for both sources.
+
+#### Histograms and Q-Q plots
+The histograms show how the reader gaps are distributed, with a normal curve fitted to each group's mean and standard deviation for comparison. The Q-Q plots give a second view by comparing the ordered gaps with the values we'd expect from a normal distribution. For this model, the residuals are the gaps after subtracting each language's average, so the shape of each language's gap distribution is the same as the shape of its residuals.
+
+```{r}
+#| label: fig-gap-diagnostics
+#| fig-width: 10
+#| fig-height: 8
+#| fig-cap: "No-label source-gap distributions and normal Q-Q plots, by language."
+old_par <- par(mfrow = c(2, 2))
+for (lang in c('English', 'Chinese')) {
+  x <- rq1a$source_gap[rq1a$language == lang]
+  hist(x, breaks = seq(-4, 4, by = 0.25), probability = TRUE,
+       xlim = c(-4, 4), main = paste(lang, 'source gaps'),
+       xlab = 'Qwen average minus human average', col = '#bbd7e8', border = 'white')
+  gap_mean <- mean(x)
+  gap_sd <- sd(x)
+  curve(dnorm(x, mean = gap_mean, sd = gap_sd), add = TRUE, col = '#9c342b', lwd = 2)
+  abline(v = 0, lty = 2)
+  qqnorm(x, main = paste(lang, 'normal Q-Q plot'), pch = 16, cex = 0.5)
+  qqline(x, col = '#9c342b')
+}
+par(old_par)
+```
+
+```{r}
+#| label: rq1a-variance-check
+variance_check <- function(x, group) {
+  group <- factor(group)
+  z <- abs(x - ave(x, group, FUN = median))
+  a <- anova(lm(z ~ group))
+  variances <- tapply(x, group, var)
+  data.frame(F = a$'F value'[1], df1 = a$Df[1], df2 = a$Df[2],
+             p = a$'Pr(>F)'[1], largest_to_smallest_variance = max(variances)/min(variances))
+}
+knitr::kable(variance_check(rq1a$source_gap, rq1a$language), digits = 3,
+             col.names = c('F', 'Num. df', 'Denom. df', 'p', 'Variance ratio'),
+             caption = "Spread of no-label gaps by language (median-based variance check).")
+```
+
+#### Screening decision
+ANOVA compares the average reader gaps against how much the gaps vary from reader to reader. The two no-label groups looked roughly bell-shaped and had similar spread: 0.61 rating points in English and 0.63 in Chinese. That supports using the planned test with a shared estimate of spread. The Q-Q plots have steps because many readers gave six whole-number ratings per source, so their gaps could land only at intervals of one sixth of a point.
+
+All four gaps flagged by the boxplot rule came from valid ratings. Removing any one of those readers would shift their language group's average gap by less than 0.007 points, so I kept all four.
+
+The model still assumes that readers are independent, and the conclusions apply to this passage set. With two sources, the model has a single difference per reader and needs no separate sphericity check.
+
+### Results
+
+```{r}
+#| label: rq1a-function
+# RQ1a: the two within-reader effects of the planned mixed ANOVA.
+# This chunk defines the function; it does not run any tests.
+run_rq1a <- function(readers) {
+  required <- c('reader_id', 'language', 'assigned_label',
+                'human_style_mean', 'qwen_style_mean', 'source_gap')
+  if (!all(required %in% names(readers))) stop('Required reader columns are missing.')
+  if (anyNA(readers[required]) || anyDuplicated(readers$reader_id)) {
+    stop('Supply one complete paired row per reader, with unique identifiers.')
+  }
+  if (!all(readers$assigned_label == 'no_label')) stop('RQ1a requires no-label readers only.')
+  if (!setequal(readers$language, c('English', 'Chinese'))) stop('Both languages are required.')
+  numeric_columns <- c('human_style_mean', 'qwen_style_mean', 'source_gap')
+  if (!all(vapply(readers[numeric_columns], function(x) is.numeric(x) && all(is.finite(x)), logical(1)))) {
+    stop('Means and gaps must be finite numeric values.')
+  }
+  if (any(abs(readers$source_gap - (readers$qwen_style_mean - readers$human_style_mean)) > 1e-10)) {
+    stop('Source gaps must equal Qwen average minus human average.')
+  }
+  readers$language <- factor(readers$language, levels = c('English', 'Chinese'))
+  if (any(table(readers$language) < 2)) stop('At least two readers per language are required.')
+
+  # Sum coding makes the intercept the average of the two language means, giving each language equal weight.
+  # With two sources, a model of paired gaps gives the mixed ANOVA source and source-by-language tests.
+  fit <- lm(source_gap ~ language, data = readers,
+            contrasts = list(language = contr.sum(2)), na.action = na.fail)
+  if (sum(residuals(fit)^2) <= .Machine$double.eps) stop('Residual variation is too small for these tests.')
+  coefficients <- coef(summary(fit))
+  df_error <- df.residual(fit)
+  f_values <- coefficients[, 't value']^2
+
+  # The language coefficient is half the English-minus-Chinese difference; double it and its SE for readable units.
+  estimate <- coefficients[, 'Estimate'] * c(1, 2)
+  standard_error <- coefficients[, 'Std. Error'] * c(1, 2)
+  margin <- qt(0.975, df_error) * standard_error
+  results <- data.frame(
+    test = c('Average source gap', 'Source gap differs by language'),
+    estimate = unname(estimate),
+    standard_error = unname(standard_error),
+    ci_low = unname(estimate - margin),
+    ci_high = unname(estimate + margin),
+    F = unname(f_values), df1 = 1, df2 = df_error,
+    p_raw = unname(pf(f_values, 1, df_error, lower.tail = FALSE)),
+    partial_eta_squared = unname(f_values / (f_values + df_error))
+  )
+  results$p_holm <- p.adjust(results$p_raw, method = 'holm')
+  # These are individual 95% intervals, not simultaneous intervals adjusted for the test family.
+  # The model assumes independent readers and common within-language gap variance, conditional on this passage set.
+  results
+}
+```
+
+```{r}
+#| label: rq1a-results
+rq1a_results <- run_rq1a(rq1a)
+write.csv(rq1a_results, 'data/derived/rq1a_tests.csv', row.names = FALSE)
+writeLines(c(paste('Executed at:', Sys.time()),
+
+             capture.output(sessionInfo())),
+           'data/derived/rq1a_execution.txt')
+```
+
+```{r}
+#| label: fig-no-label-baseline
+#| fig-alt: "Without labels, average Qwen ratings exceed human ratings by 0.45 points in English and 0.39 in Chinese."
+#| fig-width: 7
+#| fig-height: 3.2
+#| fig-cap: "Average perceived LLM-style ratings without a label. Error bars show individual 95% confidence intervals for the means. The printed gaps come from the paired reader averages."
+old_par <- par(mar = c(3, 4.5, 2, 1))
+langs <- c('English', 'Chinese')
+rating_colors <- c('#245a7a', '#a95010')
+source_fields <- c('human_style_mean', 'qwen_style_mean')
+get_cell <- function(lang, label, field) {
+  condition_means[condition_means$language == lang &
+                  condition_means$assigned_label == label &
+                  condition_means$variable == field, ]
+}
+baseline <- do.call(rbind, lapply(langs, function(lang) {
+  do.call(rbind, lapply(source_fields, function(field) get_cell(lang, 'no_label', field)))
+}))
+pos <- barplot(matrix(baseline$mean, nrow = 2), beside = TRUE, col = rating_colors,
+               names.arg = langs, ylim = c(0, 5), ylab = 'Mean LLM-style rating')
+arrows(pos, baseline$ci_low, pos, baseline$ci_high, angle = 90, code = 3, length = .05)
+gaps <- vapply(langs, function(lang) get_cell(lang, 'no_label', 'source_gap')$mean, numeric(1))
+text(pos, baseline$ci_high + .09, sprintf('%.2f', baseline$mean), cex = .9, pos = 3)
+text(colMeans(pos), 3.95, sprintf('Gap %.2f', gaps))
+legend('top', c('Human', 'Qwen'), fill = rating_colors, horiz = TRUE, bty = 'n')
+par(old_par)
+```
+
+
+```{r}
+#| label: rq1a-apa-results
+#| results: asis
+for (j in seq_len(nrow(rq1a_results))) {
+  z <- rq1a_results[j, ]
+  cat(sprintf('- RQ1a, %s: *F*(%d, %d) = %.2f, raw *p* %s, Holm-adjusted *p* %s, partial eta squared = %.3f. Estimated difference = %.3f rating points, individual 95%% CI [%.3f, %.3f].\n',
+              z$test, z$df1, z$df2, z$F, format_p(z$p_raw), format_p(z$p_holm), z$partial_eta_squared, z$estimate, z$ci_low, z$ci_high))
+}
+```
+
+The average source gap is `r round(rq1a_results$estimate[1], 3)` points, with Qwen rated higher. Its Holm-adjusted p-value is `r format.pval(rq1a_results$p_holm[1], digits = 3, eps = .001)`. This supports an average source difference for this passage set under the model assumptions.
+
+The English gap exceeds the Chinese gap by `r round(rq1a_results$estimate[2], 3)` points. Its Holm-adjusted p-value is `r round(rq1a_results$p_holm[2], 3)`. The test does not provide sufficient evidence that the gaps differ between languages. The 95% confidence interval includes zero and leaves room for a small difference in either direction.
+
+The implementation was checked on invented balanced and unequal-size examples against repeated-measures ANOVA and independent formulas. R's documentation describes [`summary.lm()`](https://stat.ethz.ch/R-manual/R-devel/library/stats/html/summary.lm.html) and [`p.adjust()`](https://stat.ethz.ch/R-manual/R-devel/library/stats/html/p.adjust.html). Each planned contrast has one numerator degree of freedom, so its F statistic is the square of its t statistic.
+
+
+# RQ1b. Which qualities went with LLM style in both languages?
+
+I averaged each passage's ratings from readers who saw no authorship label. Spearman correlation compares how those passages rank on each quality with how they rank on perceived LLM style. A positive correlation means that the passages rated higher on a quality tended to sound more like an LLM, while a negative correlation means they tended to sound less like one.
+
+```{r}
+#| label: fig-cross-language-features
+#| fig-alt: "Generality and template-likeness have similar positive correlations in both languages. Vividness has a more negative correlation in English. Apparent personal experience has negative correlations in both languages."
+#| fig-width: 8
+#| fig-height: 3.6
+#| fig-cap: "Each dot is a correlation based on 120 passage averages in one language. This view pools human and Qwen passages. The table below gives the correlations for human and Qwen passages separately."
+old_par <- par(mar = c(4.2, 14, 3, 1))
+pooled <- rq1b_comparison[rq1b_comparison$source == 'pooled', ]
+pooled <- pooled[match(features, pooled$feature), ]
+rows <- rev(seq_along(features))
+plot(NA_real_, NA_real_, xlim = c(-1, 1), ylim = c(.55, 4.45),
+     xlab = 'Spearman correlation', ylab = '', yaxt = 'n', bty = 'n')
+axis(2, at = rows, labels = feature_labels, las = 1, tick = FALSE)
+abline(h = rows, col = '#e5e7eb')
+abline(v = 0, col = '#767676', lty = 2)
+points(pooled$spearman_rho.English, rows + .11, pch = 16, col = '#245a7a', cex = 1.4)
+points(pooled$spearman_rho.Chinese, rows - .11, pch = 17, col = '#a95010', cex = 1.4)
+text(pooled$spearman_rho.English, rows + .11, sprintf('%.2f', pooled$spearman_rho.English),
+     pos = ifelse(pooled$spearman_rho.English < 0, 2, 4), cex = .85, col = '#245a7a')
+text(pooled$spearman_rho.Chinese, rows - .11, sprintf('%.2f', pooled$spearman_rho.Chinese),
+     pos = ifelse(pooled$spearman_rho.Chinese < 0, 2, 4), cex = .85, col = '#a95010')
+legend('top', inset = c(0, -.18), xpd = NA, horiz = TRUE, bty = 'n',
+       legend = c('English', 'Chinese'), col = c('#245a7a', '#a95010'), pch = c(16, 17))
+par(old_par)
+```
+
+Generality and template-likeness were where English and Chinese looked most alike. Generality had a correlation of 0.40 in English and 0.44 in Chinese, and template-likeness came in at about 0.49 in both. The associations stayed positive when I looked at human and Qwen passages separately. Those are noticeable tendencies, with plenty of variation from one passage to another.
+
+Vividness gives a different picture. In English, more vivid passages tended to sound less like LLM writing (-0.42), while in Chinese there was very little association (-0.08). Apparent personal experience went with lower LLM-style ratings in both languages, though the association was stronger in English (-0.48) than in Chinese (-0.26). We can see which ratings tended to move together here. To find out what happens when you make a passage more vivid, you'd have to change the vividness directly and have people rate the resulting passages.
+
+```{r}
+#| label: rq1b-table
+feature_table <- rq1b_comparison[rq1b_comparison$source != 'pooled', ]
+feature_table$feature <- feature_labels[match(feature_table$feature, features)]
+feature_table$source <- ifelse(feature_table$source == 'human', 'Human', 'Qwen')
+knitr::kable(feature_table[c('source', 'feature', 'spearman_rho.English', 'spearman_rho.Chinese')],
+             row.names = FALSE, col.names = c('Actual source', 'Quality', 'English', 'Chinese'), digits = 3,
+             caption = "Spearman correlations by actual source (60 passages per language and source).")
+```
+
+The comparison is descriptive. The two sets of coefficients summarize associations within each language. They do not test cross-language differences in the coefficients. Passages share readers and topic briefs, and the conclusions refer to these passages. The code rounds the means to 12 decimal places before ranking so that mathematically tied averages stay tied.
+
+# RQ2. What changed when readers saw an authorship label?
+Within each language, I asked two questions about the assigned label. The first was whether it changes how much the writing sounds like an LLM overall, using the average of each reader's human and Qwen ratings. The second was whether it changes the distance between those two ratings, using each reader's Qwen-minus-human gap. Everyone rated both sources, while each reader saw only one label condition. The two calculations give the label effect and the source-by-label interaction in the planned mixed ANOVA.
+
+### Assumptions before hypothesis results
+
+The box plots show how much reader ratings varied within each language and label group. The box spans the middle half of the values. The line inside marks the median.
+```{r}
+#| label: variance-diagnostics
+variance_diagnostics <- do.call(rbind, lapply(c('English', 'Chinese'), function(lang) {
+  d <- paired_readers[paired_readers$language == lang, ]
+  do.call(rbind, lapply(c('overall_style_mean', 'source_gap'), function(v) {
+    cbind(language = lang, outcome = v, variance_check(d[[v]], d$assigned_label))
+  }))
+}))
+knitr::kable(transform(variance_diagnostics, outcome = ifelse(outcome == 'source_gap', 'Source gap', 'Overall rating')),
+             row.names = FALSE, col.names = c('Language', 'Outcome', 'F', 'Num. df', 'Denom. df', 'p', 'Variance ratio'), digits = 5)
+export_table(variance_diagnostics, 'rq2_variance_diagnostics')
+```
+
+To compare spread, the median-based Levene test first finds the middle value in each label group. It then checks how far each reader's value falls from that group's middle and compares those distances across labels. If readers in one group are typically farther from their middle, that group is more spread out. The p-values in the table answer that assumption-check question. The four Holm pairs are for the research hypotheses. [NIST's explanation of the Levene test](https://www.itl.nist.gov/div898/handbook/eda/section3/eda35a.htm)
+
+```{r}
+#| label: fig-rq2-spread
+#| echo: false
+#| fig-width: 9
+#| fig-height: 5.5
+#| fig-cap: "Reader-level spread in each label group. Box plots in each row share the same scale. Circles outside the whiskers mark observations flagged by the boxplot rule."
+#| fig-alt: "Overall style ratings have similar spread across the three labels in both languages. The Qwen-minus-human gaps show wider boxes under the LLM label than under no label."
+old_par <- par(mfrow = c(2, 2), mar = c(3.4, 4.6, 2, .7))
+for (v in c('overall_style_mean', 'source_gap')) {
+  limits <- if (v == 'source_gap') range(paired_readers[[v]]) + c(-.14, .14) else c(1, 5)
+  for (lang in langs) {
+    d <- paired_readers[paired_readers$language == lang, ]
+    boxes <- split(d[[v]], factor(d$assigned_label, levels = label_keys))
+    boxplot(boxes, names = label_text, ylim = limits, main = lang,
+            ylab = if (v == 'source_gap') 'Qwen minus human (points)' else 'Overall LLM-style rating',
+            col = c('#DCEDF2', '#C7DCE8', '#F5D6BF'), pch = 1, cex = .55, cex.axis = .83)
+    if (v == 'source_gap') abline(h = 0, col = '#6A7681', lty = 2)
+  }
+}
+par(old_par)
+```
+
+The box plots compare spread in rating points. The Q-Q plots ask a different diagnostic question: within a group, does the distribution have roughly the shape of a normal curve? A point near the line means the observed value at that rank is close to the value expected from a normal distribution. The steps come from tied ratings.
+
+```{r}
+#| label: fig-rq2-qq
+#| fig-width: 10.5
+#| fig-height: 8
+#| out-width: 94%
+#| fig-cap: "Normal Q-Q plots for the overall ratings and source gaps in each label group. Values are centered and scaled within each group so the panels can use the same axes to compare shape."
+#| fig-alt: "Twelve Q-Q plots compare observed values with normal quantiles. Most points follow the reference lines except for some departures at the extremes and steps from tied ratings."
+old_par <- par(mfrow = c(4, 3), mar = c(2.6, 2.7, 1.9, .45), oma = c(1.6, 2.2, 0, 0))
+for (lang in langs) for (v in c('overall_style_mean', 'source_gap')) {
+  d <- paired_readers[paired_readers$language == lang, ]
+  for (i in seq_along(label_keys)) {
+    x <- d[[v]][d$assigned_label == label_keys[i]]
+    x <- as.numeric(scale(x))
+    qqnorm(x, main = paste(lang, label_text[i], if (v == 'source_gap') 'Gap' else 'Overall', sep = ' / '),
+           pch = 16, cex = .39, xlim = c(-3.25, 3.25), ylim = c(-4.5, 4.5),
+           xlab = '', ylab = '', cex.main = .72, cex.axis = .78)
+    qqline(x, col = '#9C342B', lwd = 1.25)
+  }
+}
+mtext('Expected normal quantile', side = 1, outer = TRUE, line = .4, cex = .8)
+mtext('Observed quantile (standard deviations from the group mean)', side = 2, outer = TRUE, line = .6, cex = .8)
+par(old_par)
+```
+
+
+The overall ratings had similar spread across labels, but the gaps between human and Qwen ratings spread out more under the LLM label. For example, the gap SD in English rose from 0.61 points with no label to 0.81 under the LLM label. In Chinese, it rose from 0.63 to 0.80 points. Across the three labels, the largest gap variance was 1.90 times the smallest in English and 1.74 times the smallest in Chinese.
+
+The analysis keeps the planned ANOVA because the groups were close in size (299 to 300 readers each), skew was modest, and the Q-Q plots looked broadly regular apart from some departures at the ends. The models use a shared estimate of variance within each language, so their confidence intervals and p-values are approximate when the groups differ in spread, especially for the planned contrast. All observations stayed on their original scale.
+
+The P3 fallbacks remain Kruskal-Wallis for label effects and interactions, and Mann-Whitney for the planned two-group gap comparison. They are not run as extra opportunities for significance. Rank tests would not directly test differences in means and would also require care about unequal spreads. Independence between readers remains a design assumption, conditional on this fixed passage set.
+
+### Calculate the planned tests
+The told-LLM comparison uses the source-gap model's common residual variance across all three label groups, as a planned ANOVA contrast. A negative estimate means that told-LLM reduced the source gap. This specifies an implementation detail not fixed in P3; it does not add a comparison or change the two-sided hypothesis.
+
+```{r}
+#| label: rq2-functions
+run_rq2 <- function(d) {
+  stopifnot(!anyNA(d[c('source_gap', 'overall_style_mean', 'assigned_label')]), !anyDuplicated(d$reader_id))
+  d$assigned_label <- factor(d$assigned_label, levels = c('no_label', 'told_human', 'told_llm'))
+  stopifnot(!anyNA(d$assigned_label), all(table(d$assigned_label) >= 2))
+  overall_model <- lm(overall_style_mean ~ assigned_label, data = d)
+  gap_model <- lm(source_gap ~ assigned_label, data = d)
+  omnibus <- function(model, question, family) {
+    a <- anova(model)
+    data.frame(test = question, family = family, F = a$'F value'[1], df1 = a$Df[1], df2 = a$Df[2],
+               p_raw = a$'Pr(>F)'[1], partial_eta_squared = a$'Sum Sq'[1]/sum(a$'Sum Sq'))
+  }
+  omnibus_results <- rbind(omnibus(overall_model, 'Overall label effect', 2),
+                            omnibus(gap_model, 'Source-by-label interaction', 3))
+  # The coefficient is told-LLM minus no label because no label is the reference level.
+  coefficient <- coef(summary(gap_model))['assigned_labeltold_llm', ]
+  df <- df.residual(gap_model); margin <- qt(.975, df)*coefficient['Std. Error']
+  contrast <- data.frame(test = 'Told-LLM minus no-label gap', family = 4,
+                         estimate = unname(coefficient['Estimate']), se = unname(coefficient['Std. Error']),
+                         ci_low = unname(coefficient['Estimate']-margin), ci_high = unname(coefficient['Estimate']+margin),
+                         t = unname(coefficient['t value']), df = df,
+                         p_raw = unname(coefficient['Pr(>|t|)']),
+                         standardized_difference = unname(coefficient['Estimate']/sigma(gap_model)))
+  list(omnibus = omnibus_results, contrast = contrast)
+}
+```
+
+```{r}
+#| label: rq2-results
+rq2_runs <- lapply(c('English', 'Chinese'), function(lang) run_rq2(paired_readers[paired_readers$language == lang, ]))
+rq2_omnibus <- do.call(rbind, lapply(1:2, function(j) cbind(language = c('English', 'Chinese')[j], rq2_runs[[j]]$omnibus)))
+rq2_contrasts <- do.call(rbind, lapply(1:2, function(j) cbind(language = c('English', 'Chinese')[j], rq2_runs[[j]]$contrast)))
+rq2_omnibus$p_holm <- ave(rq2_omnibus$p_raw, rq2_omnibus$family, FUN = function(p) p.adjust(p, 'holm', n = 2))
+rq2_contrasts$p_holm <- p.adjust(rq2_contrasts$p_raw, 'holm', n = 2)
+export_table(rq2_omnibus, 'rq2_omnibus')
+export_table(rq2_contrasts, 'rq2_planned_contrasts')
+```
+
+For the planned comparison, the gap change is reported both in rating points and in units of the model's residual standard deviation. Different readers received the two labels. For tests across all three labels, partial eta squared reports the fraction of the variation attributable to the effect out of the effect and its associated error.
+
+### Test statistics and interpretation
+
+**Tests across all three assigned labels**
+
+```{r}
+#| label: apa-planned-results
+display_p <- function(p) sub('^= ', '', format_p(p))
+label_tests <- data.frame(Language = rq2_omnibus$language,
+                          Effect = rq2_omnibus$test,
+                          Statistic = sprintf('*F*(%d, %d) = %.2f', rq2_omnibus$df1, rq2_omnibus$df2, rq2_omnibus$F),
+                          "Raw *p*" = display_p(rq2_omnibus$p_raw),
+                          "Holm *p*" = display_p(rq2_omnibus$p_holm),
+                          "Partial eta squared" = sprintf('%.3f', rq2_omnibus$partial_eta_squared),
+                          check.names = FALSE)
+knitr::kable(label_tests, format = 'pipe', row.names = FALSE)
+```
+
+**Planned comparison of the LLM label with no label**
+
+```{r}
+#| label: planned-contrast-table
+planned_tests <- data.frame(Language = rq2_contrasts$language,
+                            Statistic = sprintf('*t*(%d) = %.2f', rq2_contrasts$df, rq2_contrasts$t),
+                            "Raw *p*" = display_p(rq2_contrasts$p_raw),
+                            "Holm *p*" = display_p(rq2_contrasts$p_holm),
+                            "Gap change (points)" = sprintf('%+.3f', rq2_contrasts$estimate),
+                            "95% CI" = sprintf('[%.3f, %.3f]', rq2_contrasts$ci_low, rq2_contrasts$ci_high),
+                            "Standardized change" = sprintf('%+.3f', rq2_contrasts$standardized_difference),
+                            check.names = FALSE)
+knitr::kable(planned_tests, format = 'pipe', row.names = FALSE)
+```
+
+The first table asks what changed across all three labels. Overall LLM-style ratings varied by label in both languages. The Qwen-minus-human gap also varied by label in English, with little evidence of a change across all three labels in Chinese. The second table compares the LLM label with no label. @fig-label-gap-change shows the estimated change in the gap and its uncertainty.
+
+```{r}
+#| label: fig-label-gap-change
+#| echo: false
+#| fig-width: 7.4
+#| fig-height: 2.55
+#| fig-cap: "Estimated change in the Qwen-minus-human gap under the LLM label, relative to no label. Lines are individual 95% confidence intervals for the changes."
+#| fig-alt: "The English gap shrank by 0.31 points, with a 95 percent confidence interval from minus 0.42 to minus 0.20. The Chinese gap changed by minus 0.01 points, with an interval from minus 0.12 to plus 0.10."
+old_par <- par(mar = c(4.1, 6.3, 1.1, 1), mgp = c(2.05, .69, 0))
+d <- rq2_contrasts[match(langs, rq2_contrasts$language), ]
+rows <- c(2, 1)
+plot(NA, xlim = c(-.5, .23), ylim = c(.52, 2.48), xlab = 'Change in Qwen-minus-human gap (rating points)',
+     ylab = '', yaxt = 'n', xaxt = 'n', bty = 'n')
+axis(1, at = seq(-.5, .2, .1))
+axis(2, at = rows, labels = d$language, tick = FALSE, las = 1)
+abline(v = 0, lty = 2, lwd = 1.35, col = '#5F6C74')
+for (i in seq_len(nrow(d))) {
+  color <- language_colors[d$language[i]]
+  segments(d$ci_low[i], rows[i], d$ci_high[i], rows[i], lwd = 2.2, col = color)
+  points(d$estimate[i], rows[i], pch = 16, cex = 1.4, col = color)
+  text(d$estimate[i], rows[i] + .24, sprintf('%+.2f', d$estimate[i]), cex = .9, col = color)
+}
+mtext('Smaller gap', side = 3, adj = .03, line = -.35, cex = .75, col = '#344A58')
+mtext('Larger gap', side = 3, adj = .96, line = -.35, cex = .75, col = '#344A58')
+par(old_par)
+```
+
+### Group means and uncertainty
+
+The top row tracks the overall style rating across the three labels, and the bottom row tracks the Qwen-minus-human gap. The error bars show how precisely the group averages were estimated. For the ANOVA assumption check, the relevant spread is how much individual readers' gaps vary within each group.
+
+```{r}
+#| label: fig-condition-means
+#| fig-width: 9
+#| fig-height: 6
+#| fig-alt: "Mean overall ratings differ across the label groups in both languages. Compared with no label, the LLM label narrows the English source gap while the Chinese gap is nearly unchanged."
+#| fig-cap: "Average LLM-style ratings and average Qwen-minus-human gaps by assigned label. Error bars are individual 95% confidence intervals for the group means, calculated using each group's reader-level standard deviation."
+old_par <- par(mfrow = c(2, 2), mar = c(3.6, 4.6, 2.1, .6))
+label_order <- c('no_label', 'told_human', 'told_llm')
+label_names <- c('No label', 'Told human', 'Told LLM')
+for (outcome in c('overall_style_mean', 'source_gap')) {
+  is_gap <- outcome == 'source_gap'
+  limits <- if (is_gap) c(0, max(.64, max(condition_means$ci_high[condition_means$variable == outcome]) + .08)) else c(0, 5)
+  axis_label <- if (is_gap) 'Mean Qwen minus human (points)' else 'Mean LLM-style rating (1 to 5)'
+  for (lang in c('English', 'Chinese')) {
+    cells <- condition_means[condition_means$language == lang & condition_means$variable == outcome, ]
+    cells <- cells[match(label_order, cells$assigned_label), ]
+    pos <- barplot(cells$mean, names.arg = label_names, ylim = limits, ylab = axis_label,
+                   main = lang, col = c('#899eaa', '#245a7a', '#a95010'), cex.lab = .85)
+    arrows(pos, cells$ci_low, pos, cells$ci_high, angle = 90, code = 3, length = .04)
+    text(pos, cells$ci_high + diff(limits) * .025, sprintf('%.2f', cells$mean), pos = 3, cex = .85)
+  }
+}
+par(old_par)
+```
+
+The English results fit the prediction: the ratings for human passages moved much more. Compared with no label, the LLM label raised the human average by about 0.32 points and the Qwen average by only 0.01, bringing the gap down from 0.45 to 0.14 points. In Chinese, both averages rose by roughly 0.19 points. They moved together, so the gap stayed near 0.39. These are separate results for each language. A direct test of whether the label effects differ between languages was outside the plan.
+
+### What else the ANOVAs report
+The assignment asks for each ANOVA's main effects as well as its interaction. A main effect asks what happens when we average across the other part of the design. For RQ1a, that gives us one more comparison: did English and Chinese readers give higher or lower ratings overall, averaging human and Qwen scores together? For RQ2, it asks whether Qwen scored higher than human writing on average across all three labels, separately for English and Chinese.
+
+These are parts of the same ANOVAs. The four Holm pairs cover the planned hypothesis tests. The p-values below are unadjusted and describe the remaining parts of each model.
+
+```{r}
+#| label: other-model-effects
+a <- anova(lm(overall_style_mean ~ language, data = rq1a))
+other_effects <- data.frame(model = 'RQ1a', effect = 'Language main effect', F = a$'F value'[1], df1 = a$Df[1], df2 = a$Df[2], p_raw = a$'Pr(>F)'[1], partial_eta_squared = a$'Sum Sq'[1]/sum(a$'Sum Sq'))
+for (lang in c('English', 'Chinese')) {
+  d <- paired_readers[paired_readers$language == lang, ]
+  d$assigned_label <- factor(d$assigned_label)
+  fit <- lm(source_gap ~ assigned_label, d, contrasts = list(assigned_label = contr.sum(3)))
+  t_value <- coef(summary(fit))[1, 't value']; df <- df.residual(fit)
+  other_effects <- rbind(other_effects, data.frame(model = paste('RQ2', lang), effect = 'Source main effect', F = t_value^2, df1 = 1, df2 = df,
+                                                  p_raw = pf(t_value^2, 1, df, lower.tail = FALSE), partial_eta_squared = t_value^2/(t_value^2+df)))
+}
+knitr::kable(transform(other_effects, p_raw = display_p(p_raw)), format = 'pipe', digits = 3, row.names = FALSE,
+             col.names = c('Model', 'Effect', '*F*', 'Num. df', 'Denom. df', 'Raw *p*', 'Partial eta squared'))
+export_table(other_effects, 'other_model_effects_unadjusted')
+```
+
+
+# Exploratory analysis: Personal LLM use
+
+Do people who use LLMs more often give a different gap between Qwen and human writing? I compared the average ratings for human and Qwen passages, and the gap between them, in each use category. I did this separately by language and used only readers who saw no label. The survey distinguished people who had never heard of an LLM from people who had heard of one but never used it. The chart compares the four categories that report a use frequency, including "Never used." The table gives the two source averages and the gap for the same readers, including those who were unaware.
+
+```{r}
+#| label: exploratory-personal-use
+use_levels <- c('not_aware', 'aware_never_used', 'monthly_or_less', 'weekly', 'daily')
+use_labels <- c('Unaware', 'Aware, never used', 'Monthly or less', 'Weekly', 'Daily')
+use_groups <- c('language', 'ai_awareness_use_profile')
+use_summary <- summary_by(rq1a, use_groups, 'source_gap')
+use_source_means <- aggregate(rq1a[c('human_style_mean', 'qwen_style_mean')], rq1a[use_groups], mean)
+use_summary <- merge(use_summary, use_source_means, by = use_groups, sort = FALSE)
+use_summary <- use_summary[order(match(use_summary$language, langs),
+                                 match(use_summary$ai_awareness_use_profile, use_levels)), ]
+use_summary$ci_low <- use_summary$mean - qt(.975, use_summary$n - 1) * use_summary$sd / sqrt(use_summary$n)
+use_summary$ci_high <- use_summary$mean + qt(.975, use_summary$n - 1) * use_summary$sd / sqrt(use_summary$n)
+use_summary$reported_use <- use_labels[match(use_summary$ai_awareness_use_profile, use_levels)]
+knitr::kable(use_summary[c('language', 'reported_use', 'n', 'human_style_mean', 'qwen_style_mean', 'mean', 'sd')],
+             col.names = c('Language', 'Personal LLM use', 'Readers', 'Human mean', 'Qwen mean', 'Gap', 'Gap SD'),
+             digits = 2, row.names = FALSE, caption = 'No-label style ratings by personal LLM use. Human and Qwen means are on the 1 to 5 scale. The gap is Qwen minus human, in points.')
+export_table(use_summary, 'exploratory_personal_llm_use')
+```
+
+```{r}
+#| label: fig-personal-use
+#| echo: false
+#| fig-width: 8
+#| fig-height: 3.6
+#| fig-cap: "Average no-label source gap by personal LLM use. Error bars are individual 95% confidence intervals for each group mean."
+#| fig-alt: "Average gaps are positive across the four plotted frequency groups in both languages. The pattern is not a steady increase with use. Unaware respondents are listed separately in the table."
+old_par <- par(mar = c(4.5, 4.7, 2.4, .6), mgp = c(2.45, .76, 0))
+d <- use_summary[use_summary$ai_awareness_use_profile != 'not_aware', ]
+ordered <- as.vector(outer(langs, use_levels[-1], paste, sep = ' / '))
+d <- d[match(ordered, paste(d$language, d$ai_awareness_use_profile, sep = ' / ')), ]
+limits <- c(min(0, d$ci_low - .035), max(d$ci_high) + .075)
+pos <- barplot(matrix(d$mean, nrow = 2), beside = TRUE, names.arg = c('Never used', 'Monthly or less', 'Weekly', 'Daily'),
+               ylim = limits, ylab = 'Mean Qwen-minus-human gap (points)', col = language_colors, border = NA)
+arrows(pos, d$ci_low, pos, d$ci_high, angle = 90, code = 3, length = .035)
+abline(h = 0, col = '#5F6C74', lwd = .9)
+legend('top', legend = langs, fill = language_colors, horiz = TRUE, border = NA, bty = 'n', inset = c(0, -.105), xpd = NA)
+par(old_par)
+```
+
+Among English readers, daily users gave higher LLM-style ratings to both sources than readers who knew about LLMs but had never used them. Daily users averaged 2.85 for human writing and 3.34 for Qwen, compared with 2.68 and 3.14 for never-users. Both averages were higher, so the gaps were close. In Chinese, the human averages were nearly the same (2.79 for never-users and 2.78 for daily users), while the Qwen average was slightly higher for daily users (3.30 versus 3.26).
+
+Daily users had the largest gap among the groups reporting a use frequency in both languages, but the gap did not steadily rise with use. The no-label English group included only four readers who were unaware, so their average is especially uncertain. These comparisons describe the simulated sample, where the use groups can differ in other ways besides how often they use LLMs.
+
+## Agreement with the known source
+
+I used the style ratings as a rough way to ask whether daily users and people who had never used LLMs could tell the two sources apart. I counted ratings of 4 or 5 as LLM-like, ratings of 1 or 2 as human-like, and 3 as undecided. For each reader, I calculated the shares in each category separately for human and Qwen passages. I then averaged across readers, giving each reader the same weight. For the combined match rate, I gave the two sources equal weight and left out ratings of 3. The Qwen and human columns show the share of decided ratings that were 4 or 5.
+
+```{r}
+#| label: exploratory-source-agreement
+cutoff_use <- c('aware_never_used', 'daily')
+use_profiles <- rq1a[rq1a$ai_awareness_use_profile %in% cutoff_use,
+                     c('reader_id', 'ai_awareness_use_profile')]
+cutoff_rows <- merge(ratings[!is.na(ratings$llm_style),
+                              c('reader_id', 'language', 'actual_source', 'llm_style')],
+                     use_profiles, by = 'reader_id')
+cutoff_rows <- transform(cutoff_rows, llm_like = as.integer(llm_style > 3),
+                         undecided = as.integer(llm_style == 3))
+reader_cutoff <- aggregate(cbind(llm_like, undecided) ~ reader_id + language +
+                            ai_awareness_use_profile + actual_source, data = cutoff_rows, mean)
+use_cutoff <- aggregate(cbind(llm_like, undecided) ~ language + ai_awareness_use_profile +
+                         actual_source, data = reader_cutoff, mean)
+source_agreement <- reshape(use_cutoff, idvar = use_groups, timevar = 'actual_source',
+                            direction = 'wide')
+source_agreement <- source_agreement[order(match(source_agreement$language, langs),
+                                            match(source_agreement$ai_awareness_use_profile, cutoff_use)), ]
+source_agreement <- transform(source_agreement,
+                              no_decision = (undecided.human + undecided.qwen) / 2,
+                              qwen_flag = llm_like.qwen / (1 - undecided.qwen),
+                              human_flag = llm_like.human / (1 - undecided.human),
+                              matched_source = (1 - undecided.human - llm_like.human + llm_like.qwen) /
+                                               (2 - undecided.human - undecided.qwen))
+source_agreement <- merge(source_agreement, use_summary[c(use_groups, 'n', 'reported_use')],
+                          by = use_groups, sort = FALSE)
+as_percent <- function(x) sprintf('%.1f%%', 100 * x)
+knitr::kable(data.frame(Language = source_agreement$language, Use = ifelse(source_agreement$reported_use == 'Daily', 'Daily', 'Never used'),
+                        N = source_agreement$n,
+                        "Rated 3" = as_percent(source_agreement$no_decision),
+                        "Qwen flagged" = as_percent(source_agreement$qwen_flag),
+                        "Human flagged" = as_percent(source_agreement$human_flag),
+                        "Agreement" = as_percent(source_agreement$matched_source),
+                        check.names = FALSE), row.names = FALSE)
+export_table(source_agreement, 'exploratory_source_agreement')
+```
+
+In English, daily users rated more Qwen writing as LLM-like, but they also gave more human passages that rating. This offset most of the gain. Agreement with the known source was about 64% for daily users and 62% for never-users. In Chinese, daily users rated more Qwen writing as LLM-like, while the rate for human writing was about the same. Overall agreement was about 65% versus 62%. About a third of the ratings were undecided. This check shows how closely the style ratings match the known source under one scoring rule. The survey asked about style, so it did not collect direct authorship guesses.
+
+# Discussion and limitations
+
+Without a label, Qwen averaged higher style ratings than human writing. The difference between the two languages' source gaps was small and uncertain. The prediction that the LLM label would narrow the gap was supported in English. In Chinese, the estimated gap barely changed.
+
+Within the synthetic ratings, generality and template-likeness showed the clearest shared associations. I selected four items from a larger Russian-language questionnaire. The authors of that study asked about 13 qualities and then used principal component analysis to examine how the ratings went together (Litvinova & Dekhnich, 2026). My comparison covers the four qualities I selected. The items cannot tell us how much of perceived LLM style they capture in English or Chinese.
+
+The biggest change I'd make in a study with real readers is to step back and find out what people notice in the first place. For example, I've seen LLM writing that feels overdone precisely because it's so full of description. That makes me wonder whether a question about vividness captures the distinction I care about. A reader might find both a concrete detail and an ornate description vivid, while reacting to them quite differently.
+
+I'd start by asking English and Chinese readers to describe what gives them the impression that a passage was written by an LLM. Those descriptions could help build a broader set of rating questions. Once enough readers had used those questions, exploratory factor analysis could help identify which ratings tend to move together. I'd then check whether the groups of ratings make sense in both languages before comparing them.
+
+Another question for a follow-up is whether readers who use LLMs often rely on different cues from readers who have never used them. For instance, is the link between template-likeness and perceived LLM style stronger among daily users? I'd give both groups enough readers rating the same passages so that the averages for each passage are based on comparable numbers of ratings.
+
+The current ratings were generated for the assignment. A study with real readers would still need to check whether the patterns hold for new passages, other genres, and other models. Country and culture also vary alongside language in this design, which makes it hard to tell where a difference between groups comes from.
+
+Both the baseline gap and the change under the LLM label are fractions of a point. With a large sample, a difference can be estimated precisely and still be small on a five-point scale. I didn't set a threshold for what would matter in practice, so a follow-up could ask whether readers notice a difference of this size and whether it shows up with new passages.
+
+## Analysis choices relative to P3
+- Use R/Quarto rather than JASP, which P4 permits. All calculations are in executable chunks in this document. Base R `lm()` supplies the two-source mixed-ANOVA effects using reader means and gaps; `cor(..., method = 'spearman')` supplies descriptive rank correlations; `p.adjust(..., method = 'holm')` supplies the agreed corrections.
+- Retain the primary ANOVA tests, with no transformation, outlier exclusion or fallback replacement. The wider spread of gaps under the LLM label makes the common-variance results approximate.
+- Specify equal language weights for the RQ1a source effect and the full three-label model's residual variance for the planned RQ2 contrast. Report individual confidence intervals, not multiple-comparison-adjusted intervals.
+- Add partial eta squared and a model-standardized contrast difference because P4 requests standardized effect sizes. Preserve differences in rating points for interpretation.
+- Add a descriptive comparison by personal LLM use to meet P4's exploratory-analysis requirement. An additional check uses ratings above and below 3 to see how style ratings align with the known source. Age, awareness, and perceived exposure are also described in the participant summaries.
+- Round inputs to rank correlations to 12 decimal places before ranking, to preserve mathematically tied averages despite floating-point arithmetic. Original ratings and ANOVA inputs are unchanged.
+- Display the remaining ANOVA main effects for completeness, without making additional significance claims or expanding the four planned test families. No unplanned label post hoc tests or feature ANOVAs are conducted.
+
+
+# References
+
+Litvinova, T. A., & Dekhnich, O. V. (2026). When human writing looks artificial: Perceived AI-likeness as a property of text. *Research Result. Theoretical and Applied Linguistics, 12*(3), 3-31. [DOI](https://doi.org/10.18413/2313-8912-2026-12-3-0-1)
+
+Porter, B., & Machery, E. (2024). AI-generated poetry is indistinguishable from human-written poetry and is rated more favorably. *Scientific Reports, 14*, 26133. [DOI](https://doi.org/10.1038/s41598-024-76900-1)
+
+# Reproduce the analysis
+
+The public repository includes the Quarto source and verification scripts. Rebuilding the original results requires separate access to the four instructor-supplied CSVs, which are kept private. The optional simulation uses independently generated ratings and produces different estimates. The tables below identify the inputs and software used for this report.
+
+```{r}
+#| label: input-fingerprints
+input_hashes <- tools::md5sum(list.files('data/raw', pattern = '\\.csv$', full.names = TRUE))
+knitr::kable(data.frame(Input = basename(names(input_hashes)), MD5 = unname(input_hashes)))
+writeLines(c(paste('Executed at:', Sys.time()), 'Entry point: quarto render analysis.qmd',
+
+             capture.output(input_hashes), capture.output(sessionInfo())),
+           'data/derived/analysis_execution.txt')
+```
+
+```{r}
+#| label: environment
+knitr::kable(data.frame(Tool = c('R', 'knitr', 'Quarto'),
+                        Version = c(as.character(getRversion()), as.character(packageVersion('knitr')),
+                                    system2('quarto', '--version', stdout = TRUE)[1])))
+```

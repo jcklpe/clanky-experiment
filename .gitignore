@@ -1,0 +1,16 @@
+/_output/
+/.quarto/
+/.Rhistory
+/.RData
+/.Rproj.user/
+/Rplots.pdf
+/.DS_Store
+
+**/*.quarto_ipynb
+/data/raw/*
+# Enable these four exceptions together only if the instructor approves redistribution.
+#!/data/raw/Group6_P4_synthetic_passages.csv
+#!/data/raw/Group6_P4_synthetic_ratings.csv
+#!/data/raw/Group6_P4_synthetic_readers.csv
+#!/data/raw/Group6_P4_synthetic_sessions.csv
+/data/derived/

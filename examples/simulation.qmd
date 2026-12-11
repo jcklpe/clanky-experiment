@@ -1,0 +1,139 @@
+---
+title: Clankiness Across Languages simulation example
+subtitle: Independently generated ratings
+---
+
+```{r}
+#| include: false
+source("R/simulate.R")
+source("R/analysis.R")
+study <- simulate_study()
+results <- analyze_study(study)
+languages <- c("English", "Chinese")
+colors <- c(English = "#245a7a", Chinese = "#a95010")
+labels <- c("No label", "Told human", "Told LLM")
+label_codes <- c("no_label", "told_human", "told_llm")
+```
+
+A friend and I compared the distinctive style he noticed in large language model (LLM) writing in Chinese with what I had noticed in English. That got me wondering whether readers in both languages would pick up on the same clues. I use *clankiness* for the impression that a passage sounds like it came from an LLM.
+
+This optional example independently simulates passage IDs and ratings. The generated data and estimated results will differ from those in the main report, which used the instructor's original synthetic dataset.
+
+## What each reader rates
+
+Each simulated reader gets 12 passages in one language, six assigned to the human source and six assigned to the Qwen source. The reader sees the same type of label throughout the session. They see no label, are told all the passages are human-written, or are told all are LLM-written. A passage's assigned source and the label readers see are separate, an idea adapted from [Porter and Machery's study of AI-generated poetry](https://doi.org/10.1038/s41598-024-76900-1).
+
+Each passage gets an overall rating for how much it sounds like LLM writing, plus separate ratings for generality, template-likeness, vividness, and apparent personal experience. The four qualities are adapted from [Litvinova and Dekhnich's study of perceived AI authorship](https://doi.org/10.18413/2313-8912-2026-12-3-0-1). All five items use a 1 to 5 scale. Simulated missing answers represent cases where a reader could not judge an item.
+
+The demo generates `r nrow(study$readers)` reader sessions, `r nrow(study$passages)` passages, and `r format(nrow(study$ratings), big.mark = ",")` passage evaluations. For each reader, the **source gap** is their average LLM-style rating for Qwen passages minus their average for human passages. Each average uses the ratings that are present. A gap requires ratings for both sources.
+
+## RQ1a. How does the source gap compare across languages without a label?
+
+The analysis starts with the source gap for each reader and compares the average gap across the English and Chinese groups. A positive gap means those readers rated Qwen writing as sounding more like an LLM. The tests use a mixed analysis of variance (ANOVA), with source compared within each reader and language compared between readers.
+
+```{r}
+#| label: fig-no-label
+#| fig-cap: Average Qwen minus human rating gaps without labels. Lines show individual 95% confidence intervals for the group averages.
+#| fig-alt: Two dots with horizontal intervals show average source gaps for English and Chinese. The vertical zero line marks equal average ratings for human and Qwen passages.
+#| fig-width: 7
+#| fig-height: 3.0
+baseline <- subset(results$paired, assigned_label == "no_label")
+intervals <- t(vapply(languages, function(lang) {
+  mean_interval(baseline$source_gap[baseline$language == lang])
+}, numeric(3)))
+rows <- rev(seq_along(languages))
+par(mar = c(4.6, 6, 0.8, 3))
+plot(intervals[, "mean"], rows, type = "n", xlim = extendrange(c(0, intervals), f = 0.18),
+     ylim = c(0.5, 2.5), yaxt = "n", xlab = "Average Qwen minus human gap (rating points)",
+     ylab = "", bty = "n")
+axis(2, at = rows, labels = languages, las = 1, tick = FALSE)
+abline(v = 0, lty = 2, col = "grey55")
+segments(intervals[, "lower"], rows, intervals[, "upper"], rows, col = colors, lwd = 2)
+points(intervals[, "mean"], rows, col = colors, pch = 19)
+text(intervals[, "mean"], rows, sprintf("%+.2f", intervals[, "mean"]), pos = 3, col = colors)
+```
+
+```{r}
+#| label: source-tests
+knitr::kable(results$source_tests[c("test", "estimate", "ci_low", "ci_high", "p_holm")],
+             col.names = c("Comparison", "Estimate (points)", "95% CI lower",
+                           "95% CI upper", "Adjusted p"), digits = 3)
+```
+
+## RQ1b. Which qualities go with a higher LLM-style rating?
+
+For this question, the unit is the passage. Average the no-label ratings for each passage, then check whether passages that rank higher on a quality also rank higher on overall LLM style. Spearman's correlation describes the direction and strength of that association. The language comparison is descriptive.
+
+```{r}
+#| label: fig-qualities
+#| fig-cap: Spearman correlations with overall LLM-style rating, from no-label passage averages. Both passage sources are included.
+#| fig-alt: Paired English and Chinese points show correlations for all four qualities on a shared scale centered at zero.
+#| fig-width: 7.8
+#| fig-height: 3.4
+pooled <- subset(results$correlations, source == "pooled")
+rows <- rev(seq_along(features))
+par(mar = c(4.4, 12.5, 2.2, 1))
+plot(0, 0, type = "n", xlim = c(-1, 1), ylim = c(0.55, 4.45), yaxt = "n",
+     xlab = "Rank correlation with LLM-style rating", ylab = "", bty = "n")
+axis(2, at = rows, labels = feature_labels, las = 1, tick = FALSE, cex.axis = 0.86)
+abline(h = rows, col = "grey90")
+abline(v = 0, lty = 2, col = "grey55")
+for (i in seq_along(languages)) {
+  lang <- languages[i]
+  group <- pooled[pooled$language == lang, ]
+  rho <- group$spearman_rho[match(features, group$feature)]
+  y <- rows + c(0.14, -0.14)[i]
+  points(rho, y, col = colors[lang], pch = c(19, 15)[i])
+  text(rho, y, sprintf("%+.2f", rho), col = colors[lang], pos = 4, cex = 0.8)
+}
+legend("top", inset = c(0, -0.16), xpd = NA, horiz = TRUE, bty = "n",
+       legend = languages, col = colors, pch = c(19, 15))
+```
+
+## RQ2. How does the authorship label change ratings?
+
+The analysis asks two questions within each language. Do labels shift the overall LLM-style rating, averaged across the two sources? Do labels change the distance between the human and Qwen averages? The chart shows the second comparison. The planned contrast compares the source gap for readers told LLM with the gap for readers who saw no label.
+
+```{r}
+#| label: fig-label-gaps
+#| fig-cap: Average Qwen minus human gap by label. Lines joining points trace each language group. Vertical error bars show individual 95% confidence intervals for the group averages.
+#| fig-alt: English and Chinese lines connect the average source gap under each of the three labels. Error bars show uncertainty around each average.
+#| fig-width: 7
+#| fig-height: 3.9
+cell_intervals <- lapply(languages, function(lang) {
+  t(vapply(label_codes, function(label) {
+    take <- results$paired$language == lang & results$paired$assigned_label == label
+    mean_interval(results$paired$source_gap[take])
+  }, numeric(3)))
+})
+par(mar = c(4, 4.7, 2.2, 1))
+plot(0, 0, type = "n", xlim = c(0.78, 3.22), ylim = extendrange(c(0, unlist(cell_intervals))),
+     xaxt = "n", xlab = "", ylab = "Qwen minus human gap (points)", bty = "n")
+axis(1, at = seq_along(labels), labels = labels, tick = FALSE)
+abline(h = 0, lty = 2, col = "grey55")
+for (i in seq_along(languages)) {
+  x <- seq_along(labels) + c(-0.05, 0.05)[i]
+  current <- cell_intervals[[i]]
+  arrows(x, current[, "lower"], x, current[, "upper"], angle = 90, code = 3,
+         length = 0.055, col = colors[i])
+  lines(x, current[, "mean"], col = colors[i], type = "b", pch = c(19, 15)[i], lwd = 1.5)
+}
+legend("top", inset = c(0, -0.14), xpd = NA, horiz = TRUE, bty = "n",
+       legend = languages, col = colors, pch = c(19, 15))
+```
+
+```{r}
+#| label: label-tests
+knitr::kable(results$label_tests[c("language", "test", "F", "df1", "df2", "p_holm")],
+             col.names = c("Language", "Test", "F", "Numerator df", "Denominator df", "Adjusted p"),
+             digits = 3)
+knitr::kable(results$label_contrasts[c("language", "estimate", "ci_low", "ci_high", "p_holm")],
+             col.names = c("Language", "Gap change (points)", "95% CI lower",
+                           "95% CI upper", "Adjusted p"), digits = 3)
+```
+
+The analysis applies the Holm adjustment to each pair of planned tests. It adjusts the two source-gap tests together, then adjusts the English and Chinese tests together for each of the three label questions. The tests treat readers as independent and use a common estimate of spread across the groups in each comparison. The intervals shown are individual 95% intervals.
+
+## What a study with real readers could add
+
+The demo starts with four qualities from published work. A study with real readers could start one step earlier by asking readers what they notice, turning those observations into candidate items, and checking which items tend to move together. A follow-up could also vary vividness in versions of the same passage, keeping the underlying event fixed, to test whether vivid details change how LLM-like the writing sounds.
